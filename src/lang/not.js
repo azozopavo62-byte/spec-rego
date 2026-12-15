@@ -18,16 +18,12 @@
 // rolled back: `ctx.builtinErrors` and the rule cache keep what the inner evaluation
 // left in them, as OPA's negation keeps them.
 //
-// An explicit body, `not { ... }`, holds when the body yields nothing. It is carried
-// as a negated `Expr` whose term is an array comprehension over the body (marked
-// `notBody`), so name resolution, the locals stage's nested scope and the call/ref
-// checks all walk the body as they walk a comprehension's; this leaf's evaluator
-// reads the body itself and never evaluates the comprehension term. A `{` that does
-// not read as a body (`not {1, 2}`, `not {"a": 1}`) is the set or object term it
-// looks like: the body reading is tried first and backed out of on a parse error.
+// An explicit body, `not { ... }`, and a parenthesised operand, `not ( ... )`, are
+// handed to logic-ops (`syntaxOf('logic', 'not')`), which owns that syntax and
+// decides body vs set/paren term from the imports in scope.
 
 import * as evalCore from '../core/eval.js';
-import { defineNode, defineSyntax } from '../core/registry.js';
+import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
 
 const builtinRef = (name) => ({
   kind: 'Ref',
@@ -78,31 +74,12 @@ function parseExpr(p, start) {
   return { kind: 'Expr', text: p.text(start), term, negated: true, with: [] };
 }
 
-// The explicit body after `not`, or null when the `{` opens a set or object term.
-function parseBody(p, start) {
-  const mark = p.mark();
-  try {
-    p.next();
-    const body = p.parseBody('}');
-    const term = {
-      kind: 'ArrayCompr',
-      text: p.text(start),
-      term: { kind: 'Scalar', value: true, text: 'true' },
-      body,
-    };
-    return { kind: 'Expr', text: p.text(start), term, negated: true, with: [], notBody: true };
-  } catch (err) {
-    if (err?.code !== 'rego_parse_error') throw err;
-    p.reset(mark);
-    return null;
-  }
-}
-
 function parseNot(p, token) {
-  if (p.at('{')) {
-    const body = parseBody(p, token);
-    if (body !== null) return body;
-  }
+  // `not { ... }` / `not ( ... )` belong to logic-ops: its parseLogicNot is
+  // registered for exactly this handover and decides explicit body vs set/paren
+  // term by the imports in scope. Building our own body node here bypassed it
+  // (and core/negation.js, which intercepts Not evaluation, never read it).
+  if (p.at('{') || p.at('(')) return syntaxOf('logic', 'not')(p, null, token);
   return parseExpr(p, token);
 }
 
