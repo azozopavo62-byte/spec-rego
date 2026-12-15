@@ -13,6 +13,7 @@
 // the declaration stages to refuse. This leaf refuses only a non-variable in a
 // plain declaration, a parse error as OPA's.
 
+import * as compileCore from '../core/compile.js';
 import * as evalCore from '../core/eval.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
 
@@ -32,8 +33,13 @@ function parseSome(p, token) {
     p.next();
     vars.push(p.parseTerm(11));
   }
-  for (const v of vars) {
-    if (v.kind !== 'Var') p.fail('expected variable after "some"');
+  for (let i = 0; i < vars.length; i++) {
+    const v = vars[i];
+    // `some input` / `some data`: parseTerm reads a root Ref; hand it back as a
+    // Var so the locals/modules stages report it, as the fallback does.
+    if (v.kind === 'Ref' && v.path?.length === 0 && (v.head?.name === 'input' || v.head?.name === 'data')) {
+      vars[i] = { kind: 'Var', name: v.head.name, text: v.text };
+    } else if (v.kind !== 'Var') p.fail('expected variable after "some"');
   }
   return { kind: 'Some', text: p.text(token), vars, negated: false, with: [] };
 }
@@ -41,6 +47,56 @@ function parseSome(p, token) {
 function* evalSome(_literal, env) {
   yield env;
 }
+
+// `some foo; foo == input.foos[foo]`: OPA's planner evaluates the ref first, and
+// iterating it binds foo, so the comparison finds the fixpoint. This tree
+// evaluates a comparison's left side first, where the unbound foo gives nothing.
+// The comparison is symmetric, so a declared variable standing alone on the left
+// of `==`/`!=` whose other side holds it inside a ref is written the other way
+// round, after every compile stage has judged the program as written. (Restored
+// in v2: v1 dropped this fearing a clash with L031-safety, but safety only
+// reorders literals; without the swap the fixpoint cases fail.)
+function holdsVar(term, name) {
+  if (term === null || typeof term !== 'object' || term.kind === 'Scalar') return false;
+  if (term.kind === 'Var') return term.name === name;
+  return Object.values(term).some((child) =>
+    Array.isArray(child) ? child.some((item) => holdsVar(item, name)) : holdsVar(child, name));
+}
+
+function refHolds(term, name) {
+  if (term === null || typeof term !== 'object' || term.kind === 'Scalar' || term.kind === 'Var') return false;
+  if (term.kind === 'Ref') return holdsVar(term, name);
+  return Object.values(term).some((child) =>
+    Array.isArray(child) ? child.some((item) => refHolds(item, name)) : refHolds(child, name));
+}
+
+function fixBody(body) {
+  const declared = new Set();
+  for (const lit of body) if (lit?.kind === 'Some') lit.vars.forEach((v) => declared.add(v.name));
+  if (declared.size === 0) return;
+  for (const lit of body) {
+    const term = lit?.kind === 'Expr' ? lit.term : null;
+    if (term?.kind !== 'Call' || term.target?.kind !== 'builtin') continue;
+    if (term.target.name !== 'equal' && term.target.name !== 'neq') continue;
+    const [left, right] = term.args;
+    if (left?.kind === 'Var' && declared.has(left.name) && refHolds(right, left.name)) {
+      term.args = [right, left];
+    }
+  }
+}
+
+function walk(value) {
+  if (value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    if (value.some((item) => item?.kind === 'Some')) fixBody(value);
+    value.forEach(walk);
+    return;
+  }
+  if (value.kind === 'Scalar') return;
+  Object.values(value).forEach(walk);
+}
+
+compileCore.afterStages?.((program) => walk(program));
 
 defineSyntax('literal', 'some', parseSome);
 defineNode('Some', evalSome);
