@@ -41,12 +41,12 @@ const builtinRef = (name) => ({
 function commaIn(p, left) {
   const mark = p.mark();
   p.next();
-  const second = p.parseTerm(0);
+  const second = p.parseTerm(11);
   if (!p.accept('in')) {
     p.reset(mark);
     return null;
   }
-  const domain = p.parseTerm(0);
+  const domain = p.parseTerm(11);
   return {
     kind: 'Call',
     text: `${left.text}, ${second.text} in ${domain.text}`,
